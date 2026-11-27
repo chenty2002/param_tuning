@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed candidate ordering and evidence accounting for param_tuning.md."""
+"""Order parameter candidates and summarize verification evidence."""
 
 import argparse
 import hashlib
