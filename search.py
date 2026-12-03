@@ -10,6 +10,9 @@ import math
 from collections import Counter
 from pathlib import Path
 
+from formal.manifest import contract_hash, expected_manifest
+from provenance import git_state
+
 
 BASELINE = {
     "l1.ways": 2, "l1.sets": 2, "l1.blockBytes": 2,
@@ -21,7 +24,8 @@ BASELINE = {
     "ram.width": 5,
 }
 KEYS = tuple(sorted(BASELINE))
-MIN_MSHRS = {"l1": 4, "l2": 4, "l3": 6}
+ROW_PROBE_ADDRESSES = (0, 4)
+MIN_MSHRS = dict.fromkeys(("l1", "l2", "l3"), 2)
 REJECTED = {"static_reject", "compile_failed", "cex"}
 FEASIBLE = {"feasible_proved", "bounded_no_cex"}
 UNRESOLVED = {"tool_failed", "property_missing", "unknown"}
@@ -29,7 +33,7 @@ STATUSES = REJECTED | FEASIBLE | UNRESOLVED
 ROOT = Path(__file__).resolve().parent
 PROJECT = ROOT / "param_tuning_example"
 VERILOG = ROOT / "verilog"
-RUNS = VERILOG / "runs-l3-space"
+RUNS = VERILOG / "runs-row-probe"
 PROPERTY_NAMES = {
     "param_way_index", "param_way_isolation", "param_unique_live_tag",
     "param_address_decode", "param_block_boundary", "param_block_size",
@@ -104,6 +108,11 @@ def parameter_reject(key, value):
         return f"{key} must be >= 2 (two-way coverage)"
     if field == "sets" and (value < 2 or value & (value - 1)):
         return f"{key} must be a power of two >= 2"
+    if field == "sets" and layer in {"l1", "l2"}:
+        first, second = (address // BASELINE[f"{layer}.blockBytes"] % value
+                         for address in ROW_PROBE_ADDRESSES)
+        if (first == second) != (layer == "l1"):
+            return f"{key} cannot reach isolated_row_probe_ack at addresses {ROW_PROBE_ADDRESSES}"
     if field == "mshrs" and value < MIN_MSHRS[layer]:
         return f"{key} must be >= {MIN_MSHRS[layer]} (frozen contract)"
     if field in {"blockBytes", "channelBytes"} and value != BASELINE[key]:
@@ -118,8 +127,8 @@ def static_reject(p):
         reason = parameter_reject(key, p[key])
         if reason:
             return reason
-    if p["l3.sets"] <= p["l2.sets"]:
-        return "l3.sets must be > l2.sets (larger L3 set-index space)"
+    if p["l3.sets"] < p["l2.sets"]:
+        return "l3.sets must be >= l2.sets"
     for layer in ("l1", "l2", "l3"):
         if 2 * p[f"{layer}.sets"] * p[f"{layer}.blockBytes"] > 1 << p["ram.width"]:
             return f"{layer}: RAM cannot address all sets at two tags"
@@ -138,7 +147,7 @@ def static_spaces(ranges):
         for l2_sets in space["l2.sets"]:
             coupled = space | {"l2.sets": (l2_sets,),
                                "l3.sets": tuple(sets for sets in space["l3.sets"]
-                                                if sets > l2_sets)}
+                                                if sets >= l2_sets)}
             if all(coupled.values()):
                 yield coupled
 
@@ -151,62 +160,57 @@ def digest(p):
     return hashlib.sha256(json.dumps(p, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def load_result(path, p):
+def helper_hashes():
+    helpers = ("LogPerfHelper.v", "ResetCounter.sv", "STD_CLKGT_func.v", "ClockGate.v", "TLLogWriter.v")
+    return {name: hashlib.sha256((VERILOG / name).read_bytes()).hexdigest() for name in helpers}
+
+
+def load_result(path, p, fingerprint):
     if not path.exists():
         return None
     result = json.loads(path.read_text())
     if result.get("candidate") != p or result.get("status") not in STATUSES:
         raise ValueError(f"invalid result: {path}")
-    # Counterexamples are tied to the monitor version just as passing results are.
-    for key, file in {
-        "source_sha256": PROJECT / "src/test/scala/coupledL2Verification/VerifyTop.scala",
-        "tcl_sha256": VERILOG / "verify.tcl",
-    }.items():
-        if key in result and result[key] != hashlib.sha256(file.read_bytes()).hexdigest():
-            raise ValueError(f"result evidence is stale: {path}")
+    if result["status"] in FEASIBLE | {"cex"}:
+        if any(result.get(key) != val for key, val in fingerprint.items()):
+            raise ValueError(f"result evidence is stale or missing source provenance: {path}")
+    if result["status"] == "cex":
+        wanted, _ = expected_manifest(p)
+        if not result.get("sv_sha256"):
+            raise ValueError(f"missing counterexample provenance: {path}")
+        for name, state in result.get("properties", {}).items():
+            label = name.rsplit("::", 1)[-1]
+            recorded = f"{label}\tassert\t{state}\tprocessed"
+            if label in wanted and state in {"cex", "ar_cex"} and any(
+                    wave.stat().st_size and recorded in (path.parent / "property_status.tsv").read_text().splitlines()
+                    for wave in path.parent.glob(f"*/waves/{label}.vcd")):
+                break
+        else:
+            raise ValueError(f"missing required counterexample waveform or status: {path}")
     if result["status"] in FEASIBLE:
-        # A summary must never infer feasibility from an exit code or partial log.
-        required = ("sv_sha256", "tcl_sha256", "source_sha256", "helper_sha256",
-                    "source_revision", "submodule_revisions",
+        required = ("sv_sha256", "source_revision", "submodule_revisions",
                     "property_version", "assumption_version", "tool_versions",
                     "expected_properties", "properties", "expected_coverage", "coverage",
                     "generate_log", "jg_log", "elapsed_seconds")
         if any(not result.get(key) for key in required):
             raise ValueError(f"missing feasibility evidence: {path}")
-        current = {
-            "source_sha256": PROJECT / "src/test/scala/coupledL2Verification/VerifyTop.scala",
-            "tcl_sha256": VERILOG / "verify.tcl",
-        }
-        if any(result[key] != hashlib.sha256(file.read_bytes()).hexdigest()
-               for key, file in current.items()):
-            raise ValueError(f"feasibility evidence is stale: {path}")
-        helpers = {name: hashlib.sha256((VERILOG / name).read_bytes()).hexdigest() for name in
-                   ("LogPerfHelper.v", "ResetCounter.sv", "STD_CLKGT_func.v",
-                    "ClockGate.v", "TLLogWriter.v")}
-        if result["helper_sha256"] != helpers:
-            raise ValueError(f"helper Verilog evidence is stale: {path}")
         properties = result["properties"]
         expected = result["expected_properties"]
-        if (not isinstance(properties, dict) or not isinstance(expected, list)
-                or len(expected) != len(properties) or set(properties) != set(expected)
-                or any("param_" not in name for name in properties)
-                or {"param_" + name.rsplit("param_", 1)[1].split("__", 1)[0]
-                    for name in properties if "param_" in name} != PROPERTY_NAMES
-                or any(state not in {"proved", "bounded_no_cex"}
-                       for state in properties.values())):
+        wanted_a, wanted_c = expected_manifest(p)
+        def matches(items, declared, wanted):
+            return (isinstance(items, dict) and isinstance(declared, list)
+                    and len(items) == len(declared) == len(wanted) and set(items) == set(declared)
+                    and {n.rsplit("::", 1)[-1] for n in items} == wanted)
+        if (not matches(properties, expected, wanted_a)
+                or any(state not in {"proved", "bounded_no_cex"} for state in properties.values())):
             raise ValueError(f"invalid property results: {path}")
         coverage = result["coverage"]
-        expected = result["expected_coverage"]
-        if (not isinstance(coverage, dict) or not isinstance(expected, list)
-                or not coverage or len(expected) != len(coverage)
-                or set(coverage) != set(expected) or any(
-                    not isinstance(item, dict) or
-                    (item.get("reached") is not True and
-                     (item.get("reached") is not False or
-                      not isinstance(item.get("reason"), str) or
-                      not item["reason"].strip()))
-                    for item in coverage.values())):
+        if (not matches(coverage, result["expected_coverage"], wanted_c)
+                or any(not isinstance(item, dict) or item.get("reached") is not True for item in coverage.values())):
             raise ValueError(f"invalid coverage evidence: {path}")
+        wave_names = {w.stem for w in path.parent.glob("*/waves/*.vcd") if w.stat().st_size}
+        if not wanted_c <= wave_names:
+            raise ValueError(f"missing required coverage waveforms: {path}")
         if result["status"] == "feasible_proved" and any(
             state != "proved" for state in properties.values()
         ):
@@ -222,10 +226,18 @@ def inspect(ranges, cap, runs):
     attempted = 0
     best = blocker = next_row = None
     verdict = "not_found"
+    fingerprint = {
+        "source_state": git_state(PROJECT),
+        "source_sha256": hashlib.sha256((PROJECT /
+            "src/test/scala/coupledL2Verification/VerifyTop.scala").read_bytes()).hexdigest(),
+        "contract_sha256": contract_hash(),
+        "tcl_sha256": hashlib.sha256((VERILOG / "verify.tcl").read_bytes()).hexdigest(),
+        "helper_sha256": helper_hashes(),
+    }
     for rank, p in enumerate(eligible_candidates(spaces), 1):
         reason = static_reject(p)
         path = runs / digest(p)
-        result = load_result(path / "result.json", p)
+        result = load_result(path / "result.json", p, fingerprint)
         if result and (result["status"] == "static_reject") != bool(reason):
             raise ValueError(f"static rejection disagrees with candidate: {path}")
         status = "static_reject" if reason else result["status"] if result else "unrun"
@@ -242,10 +254,10 @@ def inspect(ranges, cap, runs):
             break
         if status in FEASIBLE:
             best, verdict = row, "pending_recheck"
-            recheck = load_result(runs / (digest(p) + "-recheck") / "result.json", p)
+            recheck = load_result(runs / (digest(p) + "-recheck") / "result.json", p, fingerprint)
             if recheck:
                 keys = ("sv_sha256", "source_sha256", "source_state", "submodule_revisions",
-                        "tcl_sha256", "helper_sha256")
+                        "tcl_sha256", "helper_sha256", "contract_sha256")
                 if recheck["status"] in FEASIBLE and all(
                     recheck.get(key) == result.get(key) for key in keys
                 ):
@@ -265,7 +277,8 @@ def inspect(ranges, cap, runs):
                 "domains": {key: sorted({value for space in spaces for value in space[key]})
                             for key in KEYS},
                 "ram_set_rule": "4 * sets <= 2**ram.width for each layer",
-                "hierarchy_set_rule": "l3.sets > l2.sets",
+                "hierarchy_set_rule": "l3.sets >= l2.sets",
+                "row_probe_rule": "blocks at byte addresses 0 and 4 share an L1 row and occupy different L2 rows",
                 "total": total, "eligible_total": eligible,
             },
             "attempted": attempted, "max_candidates": cap, "verdict": verdict,

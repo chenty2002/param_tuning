@@ -1,0 +1,7 @@
+// Negative queries only. The guard includes every enabled RAM access during reset.
+module LowAddress(input clock, input [`ADDR_WIDTH-1:0] a,b,ram_addr,input ram_en);
+  low_inputs: assume property (@(posedge clock) a < 32 && b < 32);
+  low_ram: assume property (@(posedge clock) !ram_en || ram_addr < 32);
+endmodule
+bind VerifyTop LowAddress low_address(.clock(clock),.a(io_0_inputAddr),.b(io_1_inputAddr),
+  .ram_addr(ram.mem_0_ext.RW0_addr),.ram_en(ram.mem_0_ext.RW0_en));

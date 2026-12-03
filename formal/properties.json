@@ -1,0 +1,103 @@
+{
+  "bus": {
+    "assert": [
+      "VerifyTop.service_l1_0.svc_first_install",
+      "VerifyTop.service_l1_1.svc_first_install",
+      "VerifyTop.service_l2_0.svc_first_install",
+      "VerifyTop.service_l2_1.svc_first_install",
+      "VerifyTop.service_l3.svc_first_install",
+      "VerifyTop.traffic.bh_grant_owner",
+      "VerifyTop.traffic.bh_acquire_reuse",
+      "VerifyTop.traffic.bh_ack_owner",
+      "VerifyTop.traffic.bh_admit_matches_acquire",
+      "VerifyTop.traffic.bh_probe_reuse",
+      "VerifyTop.traffic.bh_c_beats",
+      "VerifyTop.traffic.bh_d_beats"
+    ],
+    "cover": [
+      "VerifyTop.service_l1_0.svc_first_seen",
+      "VerifyTop.service_l1_0.svc_pair_deadline",
+      "VerifyTop.service_l1_1.svc_first_seen",
+      "VerifyTop.service_l1_1.svc_pair_deadline",
+      "VerifyTop.service_l2_0.svc_first_seen",
+      "VerifyTop.service_l2_0.svc_pair_deadline",
+      "VerifyTop.service_l2_1.svc_first_seen",
+      "VerifyTop.service_l2_1.svc_pair_deadline",
+      "VerifyTop.service_l3.svc_first_seen",
+      "VerifyTop.service_l3.svc_pair_deadline",
+      "VerifyTop.traffic.bh_six_source_burst",
+      "VerifyTop.traffic.bh_three_contested_sets",
+      "VerifyTop.traffic.bh_peer_conflict_probe",
+      "VerifyTop.traffic.bh_contention_drains",
+      "VerifyTop.traffic.bh_crossed_probes_drain",
+      "VerifyTop.traffic.bh_shared_owner_crossed_recovery"
+    ]
+  },
+  "profile": {
+    "assert": [
+      "VerifyTop.stress.cold_issue_service",
+      "VerifyTop.stress.cross_layer_issue",
+      "VerifyTop.stress.cold_grant_order"
+    ],
+    "cover": [
+      "VerifyTop.stress.workload_prefix",
+      "VerifyTop.stress.workload_drains",
+      "VerifyTop.stress.profiled_forwarding"
+    ]
+  },
+  "free": {
+    "assert": [
+      "VerifyTop.stress.bypass_data",
+      "VerifyTop.stress.no_refill_bubble"
+    ],
+    "cover": [
+      "VerifyTop.stress.two_client_overlap",
+      "VerifyTop.stress.paired_responses",
+      "VerifyTop.stress.bypass_checked",
+      "VerifyTop.stress.refill_handoff",
+      "VerifyTop.stress.refill_service_trigger",
+      "VerifyTop.stress.handoff_forwards_new_data"
+    ]
+  },
+  "crossed": {
+    "assert": [
+      "VerifyTop.integr.correct_delivery"
+    ],
+    "cover": [
+      "VerifyTop.integr.crossed_refill_delivery"
+    ]
+  },
+  "eligible": {
+    "assert": [
+      "VerifyTop.restart.eligible_restart"
+    ],
+    "cover": [
+      "VerifyTop.restart.eligible_offer"
+    ]
+  },
+  "warm": {
+    "assert": [
+      "VerifyTop.monitor.retain_private_working_set"
+    ],
+    "cover": [
+      "VerifyTop.monitor.three_installs",
+      "VerifyTop.monitor.resident_reuse"
+    ]
+  },
+  "pressure": {
+    "assert": [
+      "VerifyTop.pressure.preserve_hot_line"
+    ],
+    "cover": [
+      "VerifyTop.pressure.four_interfering_installs",
+      "VerifyTop.pressure.hot_lookup_after_pressure"
+    ]
+  },
+  "rowprobe": {
+    "assert": [],
+    "cover": [
+      "VerifyTop.rowprobe.mixed_rows",
+      "VerifyTop.rowprobe.isolated_row_probe_ack"
+    ]
+  }
+}

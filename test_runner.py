@@ -10,6 +10,11 @@ from search import BASELINE
 
 
 class RunnerTest(unittest.TestCase):
+    def test_generation_environment_failure_blocks_search(self):
+        self.assertEqual(runner.generation_failure("java.lang.NoClassDefFoundError: LazyModule"), "tool_failed")
+        self.assertEqual(runner.generation_failure("java.lang.IllegalArgumentException: requirement failed: invalid cache geometry"),
+                         "compile_failed")
+
     def test_vendored_tree_state_tracks_staged_and_untracked_sources(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -59,7 +64,7 @@ class RunnerTest(unittest.TestCase):
             output = Path(tmp) / "VerifyTop.sv"
             output.write_text("original generated SV")
             current = dict.fromkeys(("candidate", "source_sha256", "source_state",
-                                     "submodule_revisions", "tcl_sha256", "helper_sha256"), "same")
+                                     "submodule_revisions", "tcl_sha256", "helper_sha256", "contract_sha256"), "same")
             saved = current | {"sv_sha256": runner.sha(output)}
             runner.validate_resume(saved, current, output)
             with self.assertRaisesRegex(ValueError, "provenance differs"):
@@ -128,7 +133,7 @@ class RunnerTest(unittest.TestCase):
         assertions, covers = runner.expected_manifest(candidate)
         required = {"VerifyTop.param_cover_miss__l2_0", "VerifyTop.param_cover_miss__l2_1"}
         self.assertTrue(required <= covers)
-        self.assertEqual((len(assertions), len(covers)), (118, 25))
+        self.assertEqual((len(assertions), len(covers)), (246, 63))
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             log = directory / "jg.log"

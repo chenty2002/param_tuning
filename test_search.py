@@ -37,26 +37,31 @@ class SearchTest(unittest.TestCase):
         ranges, _ = search.parse_config(Path(search.__file__).with_name("search.json"))
         spaces = list(search.static_spaces(ranges))
         first = next(search.eligible_candidates(spaces))
-        self.assertEqual(first, search.BASELINE | {"l2.sets": 2})
-        known = search.BASELINE | {"l2.sets": 2}
+        self.assertEqual(first, search.BASELINE | {layer + ".mshrs": 2 for layer in ("l1", "l2", "l3")})
+        known = search.BASELINE
+        prefix = list(itertools.islice(search.eligible_candidates(spaces), 701))
+        self.assertEqual(prefix[-1], known)
+        self.assertEqual(len(set(map(search.digest, prefix))), 701)
         self.assertTrue(all(known[key] in values for key, values in ranges.items()))
         # min + n*step is unchanged: step=4 from min=2 excludes every power of two >2.
         excluded = dict(ranges, **{"l3.sets": range(2, 129, 4)})
         self.assertEqual({value for space in search.static_spaces(excluded)
                           for value in space["l3.sets"]}, set())
 
-    def test_l3_set_space_is_strictly_larger_even_with_more_ways(self):
+    def test_l3_set_space_and_row_probe_feasibility(self):
         for change in ({"l3.sets": 2}, {"l3.sets": 2, "l3.ways": 4},
-                       {"l2.sets": 4, "l3.sets": 4}, {"l2.sets": 8, "l3.sets": 4}):
-            candidate = search.BASELINE | {"l2.sets": 2} | change
+                       {"l2.sets": 8, "l3.sets": 4}):
+            candidate = search.BASELINE | change
             with self.subTest(change=change):
-                self.assertIn("l3.sets must be > l2.sets", search.static_reject(candidate))
-        self.assertIsNone(search.static_reject(search.BASELINE | {"l2.sets": 2}))
+                self.assertIn("l3.sets must be >= l2.sets", search.static_reject(candidate))
+        self.assertIsNone(search.static_reject(search.BASELINE))
+        for change in ({"l2.sets": 2}, {"l1.sets": 4}):
+            self.assertIn("isolated_row_probe_ack", search.static_reject(search.BASELINE | change))
 
     def test_empty_static_space_and_fixed_geometry(self):
         for change in ({"l1.ways": range(-1, 2)}, {"ram.width": range(1, 5)},
                        {"l3.blockBytes": range(4, 5)}, {"l2.channelBytes": range(2, 3)}):
-            ranges = {"l2.sets": range(2, 3)} | change
+            ranges = {"l2.sets": range(4, 5)} | change
             with self.subTest(ranges=ranges), tempfile.TemporaryDirectory() as tmp:
                 report = search.inspect(ranges, 0, Path(tmp))
                 self.assertEqual(report["eligible_total"], 0)
@@ -67,9 +72,9 @@ class SearchTest(unittest.TestCase):
     def test_order_and_fail_closed_results(self):
         with tempfile.TemporaryDirectory() as tmp:
             runs = Path(tmp)
-            ranges = {"l1.ways": range(1, 4), "l2.sets": range(2, 3)}
+            ranges = {"l1.ways": range(1, 4), "l2.sets": range(4, 5)}
             first, second = search.eligible_candidates(list(search.static_spaces(ranges)))
-            self.assertEqual([search.score(p)[0] for p in (first, second)], [48, 56])
+            self.assertEqual([search.score(p)[0] for p in (first, second)], [64, 72])
             self.assertEqual(search.inspect(ranges, 0, runs)["next"]["candidate"], first)
 
             path = runs / search.digest(first)
@@ -82,6 +87,12 @@ class SearchTest(unittest.TestCase):
             self.assertEqual(sum(report["counts"].values()), 3)
             self.assertIsNone(report["next"])
 
+            current = dict(contract_sha256=search.contract_hash(), source_state=search.git_state(search.PROJECT),
+                           tcl_sha256=hashlib.sha256((search.VERILOG / "verify.tcl").read_bytes()).hexdigest(),
+                           source_sha256=hashlib.sha256((search.PROJECT /
+                               "src/test/scala/coupledL2Verification/VerifyTop.scala").read_bytes()).hexdigest(),
+                           helper_sha256=search.helper_hashes())
+            record.update(current)
             record["status"] = "bounded_no_cex"
             (path / "result.json").write_text(json.dumps(record))
             with self.assertRaisesRegex(ValueError, "missing feasibility evidence"):
@@ -92,7 +103,16 @@ class SearchTest(unittest.TestCase):
             (path / "result.json").write_text(json.dumps(record))
             with self.assertRaisesRegex(ValueError, "result evidence is stale"):
                 search.inspect(ranges, 0, runs)
-            del record["source_sha256"]
+            record.update(current, sv_sha256="sv")
+            name = "VerifyTop.stress.cold_issue_service"
+            record["properties"] = {name: "cex"}
+            wave = path / "screen/waves" / (name + ".vcd")
+            wave.parent.mkdir(parents=True)
+            (path / "result.json").write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, "counterexample waveform"):
+                search.inspect(ranges, 0, runs)
+            wave.write_text("waveform fixture")
+            (path / "property_status.tsv").write_text(f"prove_result\tcex\n{name}\tassert\tcex\tprocessed\n")
             (path / "result.json").write_text(json.dumps(record))
             self.assertEqual(search.inspect(ranges, 0, runs)["next"]["candidate"], second)
             limited = search.inspect(ranges, 1, runs)
@@ -109,28 +129,29 @@ class SearchTest(unittest.TestCase):
 
             path2 = runs / search.digest(second)
             path2.mkdir()
-            good = {"candidate": second, "status": "bounded_no_cex",
-                    "sv_sha256": "sv", "tcl_sha256": hashlib.sha256(
-                        (search.VERILOG / "verify.tcl").read_bytes()).hexdigest(),
-                    "source_sha256": hashlib.sha256((search.PROJECT /
-                        "src/test/scala/coupledL2Verification/VerifyTop.scala").read_bytes()).hexdigest(),
-                    "helper_sha256": {name: hashlib.sha256((search.VERILOG /
-                        name).read_bytes()).hexdigest()
-                        for name in ("LogPerfHelper.v", "ResetCounter.sv", "STD_CLKGT_func.v",
-                                     "ClockGate.v", "TLLogWriter.v")},
+            assertions, covers = search.expected_manifest(second)
+            good = {**current, "candidate": second, "status": "bounded_no_cex",
+                    "sv_sha256": "sv",
                     "source_revision": "source",
                     "submodule_revisions": {"coupledL2": "rev"},
                     "property_version": "p", "assumption_version": "a",
                     "tool_versions": {"jg": "v"}, "generate_log": "gen.log",
                     "jg_log": "jg.log", "elapsed_seconds": 1,
-                    "expected_properties": sorted(search.PROPERTY_NAMES),
-                    "properties": {name: "bounded_no_cex" for name in search.PROPERTY_NAMES},
-                    "expected_coverage": ["param_way_two_valid"],
-                    "coverage": {"param_way_two_valid": {"reached": True}}}
+                    "expected_properties": sorted(assertions),
+                    "properties": {name: "bounded_no_cex" for name in assertions},
+                    "expected_coverage": sorted(covers),
+                    "coverage": {name: {"reached": True} for name in covers}}
             (path2 / "result.json").write_text(json.dumps(good))
+            with self.assertRaisesRegex(ValueError, "coverage waveforms"):
+                search.inspect(ranges, 0, runs)
+            def export_waves(directory):
+                directory.mkdir(parents=True)
+                for label in covers:
+                    (directory / (label + ".vcd")).write_text("waveform fixture")
+            export_waves(path2 / "suite/waves")
             self.assertEqual(search.inspect(ranges, 0, runs)["verdict"], "pending_recheck")
             recheck = runs / (search.digest(second) + "-recheck")
-            recheck.mkdir()
+            export_waves(recheck / "suite/waves")
             (recheck / "result.json").write_text(json.dumps(good))
             self.assertEqual(search.inspect(ranges, 0, runs)["verdict"], "minimum")
             self.assertIsNone(search.inspect(ranges, 0, runs)["next"])
@@ -154,10 +175,10 @@ class SearchTest(unittest.TestCase):
     def test_prepare_records_bulk_static_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:
             runs = Path(tmp)
-            ranges = {"l1.ways": range(1, 3), "l2.sets": range(2, 3)}
+            ranges = {"l1.ways": range(1, 3), "l2.sets": range(4, 5)}
             next_row = search.inspect(ranges, 0, runs)["next"]
             search.prepare(ranges, runs, next_row)
-            rejected = search.BASELINE | {"l1.ways": 1, "l2.sets": 2}
+            rejected = search.BASELINE | {"l1.ways": 1, "l2.sets": 4}
             self.assertFalse((runs / search.digest(rejected)).exists())
             evidence, = (runs / "static-pruning").glob("*.json")
             pruning = json.loads(evidence.read_text())

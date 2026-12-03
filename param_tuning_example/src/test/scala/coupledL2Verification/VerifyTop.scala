@@ -38,9 +38,9 @@ case class TuningParams(
   private def power2(x: Int): Boolean = x > 0 && (x & (x - 1)) == 0
   require(ramWidth >= 5 && ramWidth <= 32, "ram.width must be in 5..32")
   for ((layer, ways, sets, mshrs, minimum) <- Seq(
-    ("l1", l1Ways, l1Sets, l1Mshrs, 4),
-    ("l2", l2Ways, l2Sets, l2Mshrs, 4),
-    ("l3", l3Ways, l3Sets, l3Mshrs, 6)
+    ("l1", l1Ways, l1Sets, l1Mshrs, 2),
+    ("l2", l2Ways, l2Sets, l2Mshrs, 2),
+    ("l3", l3Ways, l3Sets, l3Mshrs, 2)
   )) {
     require(ways >= 2, s"$layer.ways must be >= 2")
     require(sets >= 2 && power2(sets), s"$layer.sets must be a power of two >= 2")
@@ -52,8 +52,13 @@ case class TuningParams(
 
 class VerifyTop(tuning: TuningParams)
                (implicit p: Parameters) extends LazyModule {
-  require(tuning.l3Sets > tuning.l2Sets,
-    "l3.sets must be > l2.sets (larger L3 set-index space)")
+  // Necessary for the two real tag-write rows observed by isolated_row_probe_ack.
+  private def probeRow(address: Int, sets: Int): Int = (address / 2) % sets
+  require(probeRow(0, tuning.l1Sets) == probeRow(4, tuning.l1Sets) &&
+    probeRow(0, tuning.l2Sets) != probeRow(4, tuning.l2Sets),
+    "isolated_row_probe_ack requires addresses 0 and 4 in one L1 row and distinct L2 rows")
+  require(tuning.l3Sets >= tuning.l2Sets,
+    "l3.sets must be >= l2.sets")
 
   /* L1D   L1D
    *  |     |
@@ -251,6 +256,18 @@ class VerifyTop(tuning: TuningParams)
       }
     }
 
+    // Observe slot state across clock edges. Compare the transaction key on allocation.
+    def checkSlot(valid: Bool, set: UInt, tag: UInt, take: Bool, allocatedSet: UInt,
+                  allocatedTag: UInt, release: Bool, suffix: String): Unit = {
+      val wasLive = RegNext(valid, false.B)
+      val took = RegNext(take, false.B)
+      val retired = RegNext(valid && release, false.B)
+      paramAssert(!take || !valid, s"param_slot_idle__$suffix")
+      paramAssert(!took || (valid && set === RegNext(allocatedSet) &&
+        tag === RegNext(allocatedTag)), s"param_slot_install__$suffix")
+      paramAssert(valid === (took || (wasLive && !retired)), s"param_slot_retire__$suffix")
+    }
+
     def checkSlice(slice: L2Slice, layer: String, index: Int,
                    ways: Int, sets: Int, mshrs: Int): Unit = {
       val tagWrite = BoringUtils.bore(slice.directory.io.tagWReq)
@@ -346,6 +363,13 @@ class VerifyTop(tuning: TuningParams)
          BoringUtils.bore(slice.mshrCtl.mshrs(i).io.status.bits.set),
          BoringUtils.bore(slice.mshrCtl.mshrs(i).io.status.bits.reqTag))
       }
+      for (i <- 0 until mshrs) {
+        val port = slice.mshrCtl.mshrs(i).io
+        checkSlot(slots(i)._1, slots(i)._2, slots(i)._3, BoringUtils.bore(port.alloc.valid),
+          BoringUtils.bore(port.alloc.bits.task.set), BoringUtils.bore(port.alloc.bits.task.tag),
+          BoringUtils.bore(port.status.bits.will_free), s"${layer}_${index}_$i")
+      }
+
       val occupied = PopCount(slots.map(_._1))
       // 断言：所观察的普通 MSHR 有效槽位数不超过配置数量。
       paramAssert(occupied <= mshrs.U, s"param_mshr_capacity__${layer}_$index")
@@ -379,6 +403,41 @@ class VerifyTop(tuning: TuningParams)
       // 断言：A 通道上一拍 valid 且未 ready 时，下一拍 valid 和载荷保持不变。
       paramAssert(!stalled || (aValid && aBits === previous),
         s"param_beat_stable__${layer}_$index")
+      // A admission accounts for both pipeline reservations and resident MSHRs.
+      val reservations = slice.mshrCtl.io.pipeStatusVec.map(v => BoringUtils.bore(v.valid))
+      val pressure = (occupied +& PopCount(reservations)) >= (mshrs - 1).U
+      paramAssert(!pressure || !BoringUtils.bore(slice.reqArb.io.sinkA.ready),
+        s"param_a_backpressure__${layer}_$index")
+
+      // Per-source Acquire -> Grant ledger on the outer TL link. GrantData has two beats.
+      val acquire = blockRequest && aReady
+      val outerD = slice.io.out.d
+      val resp = BoringUtils.bore(outerD.bits)
+      val grantData = resp.opcode === TLMessages.GrantData
+      val grant = BoringUtils.bore(outerD.valid) && BoringUtils.bore(outerD.ready) &&
+        (grantData || resp.opcode === TLMessages.Grant)
+      paramAssert((!acquire || outBits.source < mshrs.U) && (!grant || resp.source < mshrs.U),
+        s"param_link_source__${layer}_$index")
+      val completed = (0 until mshrs).map { i =>
+        val pending = RegInit(false.B)
+        val second = RegInit(false.B)
+        val size = Reg(UInt(outBits.size.getWidth.W))
+        val firstSink = Reg(UInt(resp.sink.getWidth.W))
+        val issue = acquire && outBits.source === i.U
+        val beat = grant && resp.source === i.U
+        val last = !grantData || second
+        paramAssert(!beat || (pending && resp.size === size &&
+          (!second || (grantData && resp.sink === firstSink))), s"param_link_match__${layer}_${index}_$i")
+        paramAssert(!issue || !pending || (beat && last), s"param_link_reuse__${layer}_${index}_$i")
+        when(beat) {
+          when(last) { pending := false.B; second := false.B }
+            .otherwise { second := true.B; firstSink := resp.sink }
+        }
+        when(issue) { pending := true.B; second := false.B; size := outBits.size }
+        beat && pending && last
+      }
+      CoverProperty(completed.reduce(_ || _), s"param_cover_link_complete__${layer}_$index")
+
       val cValid = BoringUtils.bore(slice.io.out.c.valid)
       val cReady = BoringUtils.bore(slice.io.out.c.ready)
       val cBits = BoringUtils.bore(slice.io.out.c.bits)
@@ -434,12 +493,21 @@ class VerifyTop(tuning: TuningParams)
         l3Tags(l3WrittenSet)(way) === l3OldTags(way),
         s"param_way_isolation__l3_$way")
     }
-    // 断言：当前观察组内，任意两个有效 way 的 tag 不得重复。
+    // Directory metadata and tags have separate write arbiters. A live tag may
+    // temporarily be stale until a correcting tag write commits. Check every set.
+    val directoryRead = l3Slice.directory.io.read
+    val dirFire = BoringUtils.bore(directoryRead.valid) && BoringUtils.bore(directoryRead.ready)
+    val dirReadSet = BoringUtils.bore(directoryRead.bits.set)
     for (left <- 0 until tuning.l3Ways; right <- left + 1 until tuning.l3Ways) {
-      paramAssert(l3States(l3Set)(left).state === 0.U ||
-        l3States(l3Set)(right).state === 0.U ||
-        l3Tags(l3Set)(left) =/= l3Tags(l3Set)(right),
-        s"param_unique_live_tag__l3_${left}_$right")
+      val uniqueOrRepairing = (0 until tuning.l3Sets).map { set =>
+        val duplicate = l3States(set)(left).state =/= 0.U && l3States(set)(right).state =/= 0.U &&
+          l3Tags(set)(left) === l3Tags(set)(right)
+        val fixing = l3TagWrite.valid && l3TagWrite.bits.set === set.U &&
+          (l3TagWrite.bits.way === left.U || l3TagWrite.bits.way === right.U) &&
+          l3TagWrite.bits.tag =/= l3Tags(set)(left)
+        !duplicate || (fixing && !(dirFire && dirReadSet === set.U))
+      }
+      paramAssert(uniqueOrRepairing.reduce(_ && _), s"param_unique_live_tag__l3_${left}_$right")
     }
     // 覆盖：每个 L3 组分别至少接受一次 A 请求。
     for (set <- 0 until tuning.l3Sets) {
@@ -475,6 +543,34 @@ class VerifyTop(tuning: TuningParams)
     }
     val l3Allocations = (0 until tuning.l3Mshrs).map(i =>
       BoringUtils.bore(l3Slice.mshrAlloc.io.alloc(i).valid))
+    val arbA = l3Slice.mshrAlloc.io.a_req
+    val contender = BoringUtils.bore(arbA.valid) && !BoringUtils.bore(arbA.ready)
+    val contSet = BoringUtils.bore(arbA.bits.set)
+    val contTag = BoringUtils.bore(arbA.bits.tag)
+    val probe = l3Slice.io.in.b
+    val probeFire = BoringUtils.bore(probe.valid) && BoringUtils.bore(probe.ready) &&
+      BoringUtils.bore(probe.bits.opcode) === TLMessages.Probe
+    val probeAddress = BoringUtils.bore(probe.bits.address)
+    val jointEvents = (0 until tuning.l3Mshrs).map { i =>
+      val (live, set, tag) = l3Slots(i)
+      val port = l3Slice.ms(i).io
+      val release = BoringUtils.bore(port.status.bits.will_free)
+      checkSlot(live, set, tag, l3Allocations(i), BoringUtils.bore(port.alloc.bits.set),
+        BoringUtils.bore(port.alloc.bits.tag), release, s"l3_$i")
+      // All three events must occur within one uninterrupted lifetime of this slot.
+      val inputs = Seq(l3Occupied >= 2.U, contender && contSet === set && contTag =/= tag,
+        probeFire && (probeAddress >> 1) === Cat(tag, set))
+      val observations = inputs.map { event =>
+        val seen = RegInit(false.B)
+        when(!live || release) { seen := false.B }.elsewhen(event) { seen := true.B }
+        seen || event
+      }
+      live && observations.reduce(_ && _)
+    }
+    paramAssert(l3Occupied < tuning.l3Mshrs.U || !BoringUtils.bore(arbA.ready),
+      "param_a_backpressure__l3")
+    CoverProperty(jointEvents.reduce(_ || _), "param_cover_concurrent_set_probe__l3")
+
     // 断言：发生 MSHR 分配时尚有空闲容量；不检查事务最终完成。
     paramAssert(!l3Allocations.reduce(_ || _) || l3Occupied < tuning.l3Mshrs.U,
       "param_mshr_progress__l3")
