@@ -19,6 +19,3 @@ module Burst #(parameter W=5)(input clock,reset,issue,input [8:0] source,input [
     end
   end
 endmodule
-module BothClients(input clock,reset,input [3:0] done);
-  three_per_link: cover property (@(posedge clock) disable iff(reset) &done);
-endmodule

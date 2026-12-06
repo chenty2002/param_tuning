@@ -1,5 +1,4 @@
 """Execute isolated assumption environments and export one candidate's evidence."""
-import argparse
 import json
 from pathlib import Path
 import subprocess
@@ -13,7 +12,7 @@ SOURCES = {
     "core": (),
     "eligible": ("Restart.sv", "restart_bind.sv"),
     "rows": ("RowProbe.sv",),
-    "burst": ("Burst.sv",),
+    "burst": ("Burst.sv", "PairProbe.sv"),
 }
 SECONDS = dict(core=180, eligible=60, rows=60, burst=60)
 
@@ -50,7 +49,7 @@ def checked_window(directory, rtl, width):
     return path
 
 
-def query(root, p, suite, expected, stage, *, screen=False, pair_probe=False):
+def query(root, p, suite, expected, stage, *, screen=False):
     directory = root / stage
     directory.mkdir()
     width = p["ram.width"]
@@ -59,9 +58,7 @@ def query(root, p, suite, expected, stage, *, screen=False, pair_probe=False):
     sources = [HERE / name for name in SOURCES[suite]]
     if suite in {"rows", "burst"}:
         binding = directory / "bind.sv"
-        if suite == "burst" and pair_probe:
-            sources.append(HERE / "PairProbe.sv")
-        binding.write_text(row_binding(p) if suite == "rows" else burst_binding(p, pair_probe=pair_probe))
+        binding.write_text(row_binding(p) if suite == "rows" else burst_binding(p))
         sources.append(binding)
     window = ""
     if screen and width > 5:
@@ -115,9 +112,9 @@ def query(root, p, suite, expected, stage, *, screen=False, pair_probe=False):
     return proof[1], states
 
 
-def verify(root, *, pair_probe=False):
+def verify(root):
     p = json.loads((root / "candidate.json").read_text())
-    groups = suites(p, pair_probe=pair_probe)
+    groups = suites(p)
     shortcut = negative_query(p)
     states = {}
     outcomes = []
@@ -135,7 +132,7 @@ def verify(root, *, pair_probe=False):
     if not states:
         for suite, (asserts, covers) in groups.items():
             expected = dict.fromkeys(asserts, "assert") | dict.fromkeys(covers, "cover")
-            outcome, batch = query(root, p, suite, expected, suite, pair_probe=pair_probe)
+            outcome, batch = query(root, p, suite, expected, suite)
             outcomes.append(outcome)
             states.update(batch)
             if failed(batch):
@@ -153,6 +150,4 @@ def verify(root, *, pair_probe=False):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pair-probe", action="store_true")
-    verify(Path.cwd(), pair_probe=parser.parse_args().pair_probe)
+    verify(Path.cwd())

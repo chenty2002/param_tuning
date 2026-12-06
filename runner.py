@@ -13,7 +13,7 @@ from pathlib import Path
 
 from formal.manifest import contract_hash, expected_manifest
 from provenance import git_revision, git_state
-from search import (FEASIBLE, PAIR_PROBE_RUNS, PROJECT, PROPERTY_NAMES, RUNS, VERILOG,
+from search import (FEASIBLE, PROJECT, PROPERTY_NAMES, RUNS, VERILOG,
                     helper_hashes, inspect, parse_config, prepare)
 
 
@@ -64,7 +64,7 @@ def generation_failure(log):
     return "tool_failed"
 
 
-def parse_jg(directory, log, candidate=None, *, pair_probe=False):
+def parse_jg(directory, log, candidate=None):
     raw = log.read_text()
     manifest = directory / "property_manifest.tsv"
     statuses = directory / "property_status.tsv"
@@ -101,7 +101,7 @@ def parse_jg(directory, log, candidate=None, *, pair_probe=False):
     actual_a = {n.rsplit("::", 1)[-1] for n in assertions}
     actual_c = {n.rsplit("::", 1)[-1] for n in covers}
     if candidate is not None:
-        wanted_a, wanted_c = expected_manifest(candidate, pair_probe=pair_probe)
+        wanted_a, wanted_c = expected_manifest(candidate)
         if not (actual_a <= wanted_a and actual_c <= wanted_c):
             return "property_missing", "unexpected property or type", properties, coverage
         complete = actual_a == wanted_a and actual_c == wanted_c
@@ -157,10 +157,8 @@ def parse_jg(directory, log, candidate=None, *, pair_probe=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("search.json"))
-    parser.add_argument("--runs", type=Path,
-                        help="directory for candidate snapshots, logs and waveforms")
-    parser.add_argument("--pair-probe", action="store_true",
-                        help="require two Generator Acquires with a Probe and three Acquires per L2 link")
+    parser.add_argument("--runs", type=Path, default=RUNS,
+                        help="directory for candidate parameters, logs and waveforms")
     parser.add_argument("--recheck", action="store_true",
                         help="independently regenerate and verify the selected candidate")
     parser.add_argument("--search", action="store_true",
@@ -174,13 +172,12 @@ def main():
     if args.search and (args.recheck or args.resume_generated or args.finalize_existing):
         parser.error("--search cannot be combined with recheck/resume/finalize")
     ranges, cap = parse_config(args.config)
-    pair_probe = args.pair_probe
-    runs = (args.runs or (PAIR_PROBE_RUNS if pair_probe else RUNS)).resolve()
-    report = inspect(ranges, cap, runs, pair_probe=pair_probe)
+    runs = args.runs.resolve()
+    report = inspect(ranges, cap, runs)
     if args.search:
         runs.mkdir(parents=True, exist_ok=True)
         (runs / "search_summary.json").write_text(json.dumps(report, indent=2) + "\n")
-        if not pair_probe and runs == RUNS.resolve():
+        if runs == RUNS.resolve():
             (VERILOG / "search_summary.json").write_text(json.dumps(report, indent=2) + "\n")
     recheck = args.recheck or (args.search and report["verdict"] == "pending_recheck")
     row = report["best"] if recheck else report["next"]
@@ -196,9 +193,8 @@ def main():
         if not snapshot.exists():
             snapshot.write_text(json.dumps(row["candidate"], indent=2, sort_keys=True) + "\n")
     else:
-        prepare(ranges, runs, row, pair_probe=pair_probe)
-    provenance = provenance_for(args.config) | {"pair_probe": pair_probe}
-    run_candidate(row, provenance, recheck_of=report["best"] if recheck else None,
+        prepare(ranges, runs, row)
+    run_candidate(row, provenance_for(args.config), recheck_of=report["best"] if recheck else None,
                   resume=args.resume_generated, finalize=args.finalize_existing)
     return args.search
 
@@ -206,6 +202,7 @@ def main():
 def provenance_for(config):
     dependencies = ("coupledL2", "coupledL2/HuanCun", "coupledL2/rocket-chip", "coupledL2/utility")
     return {
+        "pair_probe": True,
         "source_revision": git_revision(PROJECT),
         "source_sha256": sha(PROJECT / "src/test/scala/coupledL2Verification/VerifyTop.scala"),
         "source_state": git_state(PROJECT),
@@ -236,7 +233,6 @@ def run_candidate(row, provenance, *, recheck_of=None, resume=False, finalize=Fa
         raise ValueError("finalize requires completed JG evidence")
     start = time.monotonic()
     result = dict(provenance, candidate=row["candidate"], rank=row["rank"])
-    pair_probe = result.get("pair_probe", False)
     metadata = directory / "run_metadata.json"
     if resume or finalize:
         if not metadata.is_file():
@@ -272,8 +268,6 @@ def run_candidate(row, provenance, *, recheck_of=None, resume=False, finalize=Fa
         result["sv_sha256"] = sha(output)
         metadata.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
         verify_command = [sys.executable, "-B", str(TCL.parent.parent / "formal/verify.py")]
-        if pair_probe:
-            verify_command.append("--pair-probe")
         code, seconds = (0, 0.0) if finalize else execute(
             verify_command, directory, directory / "jg.log", 2100)
         result["jg_seconds"] = seconds
@@ -283,7 +277,7 @@ def run_candidate(row, provenance, *, recheck_of=None, resume=False, finalize=Fa
             result.update(status="tool_failed", reason=f"JG exit status {code}")
         else:
             status, reason, properties, coverage = parse_jg(directory, directory / "jg.log",
-                                                             row["candidate"], pair_probe=pair_probe)
+                                                             row["candidate"])
             result.update(status=status, reason=reason, properties=properties, coverage=coverage)
             if status in FEASIBLE:
                 mill_version = subprocess.check_output(

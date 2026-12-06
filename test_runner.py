@@ -65,10 +65,11 @@ class RunnerTest(unittest.TestCase):
             output.write_text("original generated SV")
             current = dict.fromkeys(("candidate", "source_sha256", "source_state",
                                      "submodule_revisions", "tcl_sha256", "helper_sha256", "contract_sha256"), "same")
+            current["pair_probe"] = True
             saved = current | {"sv_sha256": runner.sha(output)}
             runner.validate_resume(saved, current, output)
             with self.assertRaisesRegex(ValueError, "resume workload differs"):
-                runner.validate_resume(saved, current | {"pair_probe": True}, output)
+                runner.validate_resume(saved | {"pair_probe": False}, current, output)
             with self.assertRaisesRegex(ValueError, "provenance differs"):
                 runner.validate_resume(saved, current | {"source_sha256": "changed"}, output)
             output.write_text("changed SV")
@@ -135,7 +136,7 @@ class RunnerTest(unittest.TestCase):
         assertions, covers = runner.expected_manifest(candidate)
         required = {"VerifyTop.param_cover_miss__l2_0", "VerifyTop.param_cover_miss__l2_1"}
         self.assertTrue(required <= covers)
-        self.assertEqual((len(assertions), len(covers)), (168, 30))
+        self.assertEqual((len(assertions), len(covers)), (168, 32))
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             log = directory / "jg.log"

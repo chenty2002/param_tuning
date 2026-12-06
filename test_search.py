@@ -37,11 +37,11 @@ class SearchTest(unittest.TestCase):
         ranges, _ = search.parse_config(Path(search.__file__).with_name("search.json"))
         spaces = list(search.static_spaces(ranges))
         first = next(search.eligible_candidates(spaces))
-        self.assertEqual(first, search.BASELINE | {"l3.mshrs": 2})
+        self.assertEqual(first, search.BASELINE | {"l1.mshrs": 2, "l3.mshrs": 2})
         known = search.BASELINE
-        prefix = list(itertools.islice(search.eligible_candidates(spaces), 57))
+        prefix = list(itertools.islice(search.eligible_candidates(spaces), 309))
         self.assertEqual(prefix[-1], known)
-        self.assertEqual(len(set(map(search.digest, prefix))), 57)
+        self.assertEqual(len(set(map(search.digest, prefix))), 309)
         self.assertTrue(all(known[key] in values for key, values in ranges.items()))
         # min + n*step is unchanged: step=4 from min=2 excludes every power of two >2.
         excluded = dict(ranges, **{"l3.sets": range(2, 129, 4)})
@@ -57,25 +57,24 @@ class SearchTest(unittest.TestCase):
         self.assertIsNone(search.static_reject(search.BASELINE))
         self.assertIn("separate_rows_probe_ack", search.static_reject(search.BASELINE | {"l2.sets": 2}))
         self.assertIsNone(search.static_reject(search.BASELINE | {"l1.sets": 4}))
-        for layer in ("l1", "l2"):
-            self.assertIn("three_per_link", search.static_reject(search.BASELINE | {f"{layer}.mshrs": 2}))
         self.assertIsNone(search.static_reject(search.BASELINE | {"l3.mshrs": 2}))
 
-    def test_pair_probe_admits_two_generator_sources_and_stops_on_unknown(self):
+    def test_two_generator_sources_enter_search_and_unknown_stops_it(self):
         p = search.BASELINE | {"l1.mshrs": 2}
-        self.assertIsNone(search.static_reject(p, pair_probe=True))
-        self.assertIn("three_per_link", search.static_reject(p | {"l2.mshrs": 2}, pair_probe=True))
+        self.assertIsNone(search.static_reject(p))
+        self.assertIn("outer_three", search.static_reject(p | {"l2.mshrs": 2}))
         with tempfile.TemporaryDirectory() as tmp:
             runs = Path(tmp)
             path = runs / search.digest(p) / "result.json"
             path.parent.mkdir()
             path.write_text(json.dumps({"candidate": p, "status": "unknown", "pair_probe": True}))
             ranges = {"l1.mshrs": range(2, 5, 2)}
-            report = search.inspect(ranges, 0, runs, pair_probe=True)
+            report = search.inspect(ranges, 0, runs)
             self.assertEqual(report["eligible_total"], 2)
             self.assertEqual(report["verdict"], "undetermined")
             self.assertEqual(report["blocker"]["candidate"], p)
             self.assertIsNone(report["next"])
+            path.write_text(json.dumps({"candidate": p, "status": "unknown", "pair_probe": False}))
             with self.assertRaisesRegex(ValueError, "different workload"):
                 search.load_result(path, p, {})
 
@@ -100,7 +99,7 @@ class SearchTest(unittest.TestCase):
 
             path = runs / search.digest(first)
             path.mkdir()
-            record = {"candidate": first, "status": "tool_failed"}
+            record = {"candidate": first, "status": "tool_failed", "pair_probe": True}
             (path / "result.json").write_text(json.dumps(record))
             report = search.inspect(ranges, 0, runs)
             self.assertEqual(report["blocker"]["rank"], 1)
@@ -151,7 +150,7 @@ class SearchTest(unittest.TestCase):
             path2 = runs / search.digest(second)
             path2.mkdir()
             assertions, covers = search.expected_manifest(second)
-            good = {**current, "candidate": second, "status": "bounded_no_cex",
+            good = {**current, "candidate": second, "status": "bounded_no_cex", "pair_probe": True,
                     "sv_sha256": "sv",
                     "source_revision": "source",
                     "submodule_revisions": {"coupledL2": "rev"},

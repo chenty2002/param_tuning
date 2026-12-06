@@ -9,6 +9,6 @@
   },
   "burst": {
     "assert": [],
-    "cover": ["VerifyTop.overlap.three_per_link"]
+    "cover": ["VerifyTop.workload.two_with_probe", "VerifyTop.workload.outer_three", "VerifyTop.workload.combined"]
   }
 }
