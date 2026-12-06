@@ -67,6 +67,8 @@ class RunnerTest(unittest.TestCase):
                                      "submodule_revisions", "tcl_sha256", "helper_sha256", "contract_sha256"), "same")
             saved = current | {"sv_sha256": runner.sha(output)}
             runner.validate_resume(saved, current, output)
+            with self.assertRaisesRegex(ValueError, "resume workload differs"):
+                runner.validate_resume(saved, current | {"pair_probe": True}, output)
             with self.assertRaisesRegex(ValueError, "provenance differs"):
                 runner.validate_resume(saved, current | {"source_sha256": "changed"}, output)
             output.write_text("changed SV")

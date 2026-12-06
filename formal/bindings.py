@@ -30,7 +30,7 @@ def row_binding(p):
     return f"bind VerifyTop RowProbe #(.W({p['ram.width']})) rowprobe(\n  {connections});\n"
 
 
-def burst_binding(p):
+def burst_binding(p, *, pair_probe=False):
     links = ("generators.auto_out_", "generators_1.auto_out_",
              L2 + ".io_out_", "coupledL2_1.slices_0.io_out_")
     result = []
@@ -38,8 +38,15 @@ def burst_binding(p):
         issue = f"{link}a_valid && {link}a_ready && ({link}a_bits_opcode==6 || {link}a_bits_opcode==7)"
         ready = "1'b1" if i < 2 else link + "d_ready"
         grant = f"{link}d_valid && {ready} && ({link}d_bits_opcode==4 || {link}d_bits_opcode==5)"
-        result.append(f"bind VerifyTop Burst #(.W({p['ram.width']})) stream{i}("
+        monitor = "PairProbe" if pair_probe and i < 2 else "Burst"
+        probe = f",{link}b_valid" if monitor == "PairProbe" else ""
+        result.append(f"bind VerifyTop {monitor} #(.W({p['ram.width']})) stream{i}("
                       f"clock,reset,{issue},{link}a_bits_source,{link}a_bits_address,"
-                      f"{grant},{link}d_bits_source);")
-    result.append("bind VerifyTop BothClients overlap(clock,reset,{stream0.done,stream1.done,stream2.done,stream3.done});")
+                      f"{grant},{link}d_bits_source{probe});")
+    if pair_probe:
+        result.append("bind VerifyTop Workload workload(clock,reset,"
+                      "{stream1.done,stream0.done},{stream3.done,stream2.done});")
+    else:
+        result.append("bind VerifyTop BothClients overlap(clock,reset,"
+                      "{stream0.done,stream1.done,stream2.done,stream3.done});")
     return "\n".join(result) + "\n"

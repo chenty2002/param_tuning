@@ -73,15 +73,18 @@ def core_manifest(candidate):
     return assertions, covers
 
 
-def suites(candidate):
+def suites(candidate, *, pair_probe=False):
     result = {"core": core_manifest(candidate)}
     for suite, names in json.loads((FORMAL / "properties.json").read_text()).items():
         result[suite] = (set(names["assert"]), set(names["cover"]))
+    if pair_probe:
+        result["burst"] = (set(), {f"VerifyTop.workload.{name}" for name in
+                                   ("two_with_probe", "outer_three", "combined")})
     return result
 
 
-def expected_manifest(candidate):
-    groups = suites(candidate).values()
+def expected_manifest(candidate, *, pair_probe=False):
+    groups = suites(candidate, pair_probe=pair_probe).values()
     return tuple(set.union(*items) for items in zip(*groups))
 
 

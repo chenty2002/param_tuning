@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parent
 PROJECT = ROOT / "param_tuning_example"
 VERILOG = ROOT / "verilog"
 RUNS = VERILOG / "runs-generator"
+PAIR_PROBE_RUNS = VERILOG / "runs-generator-pair-probe"
 PROPERTY_NAMES = {
     "param_way_index", "param_way_isolation", "param_unique_live_tag",
     "param_address_decode", "param_block_boundary", "param_block_size",
@@ -102,7 +103,7 @@ def candidates(ranges):
                 heapq.heappush(heap, (score(candidate(other)), other))
 
 
-def parameter_reject(key, value):
+def parameter_reject(key, value, *, pair_probe=False):
     layer, field = key.split(".")
     if field == "ways" and value < 2:
         return f"{key} must be >= 2 (two-way coverage)"
@@ -115,7 +116,8 @@ def parameter_reject(key, value):
             return f"{key} cannot reach separate_rows_probe_ack at addresses {ROW_PROBE_ADDRESSES}"
     if field == "mshrs" and value < MIN_MSHRS[layer]:
         return f"{key} must be >= {MIN_MSHRS[layer]}"
-    if key in {"l1.mshrs", "l2.mshrs"} and value < 3:
+    needs_three = key == "l2.mshrs" or (key == "l1.mshrs" and not pair_probe)
+    if needs_three and value < 3:
         return f"{key} needs at least three Acquire source IDs for three_per_link"
     if field in {"blockBytes", "channelBytes"} and value != BASELINE[key]:
         return f"{key} is fixed at {BASELINE[key]} by ParamVerifyTop"
@@ -124,9 +126,9 @@ def parameter_reject(key, value):
     return None
 
 
-def static_reject(p):
+def static_reject(p, *, pair_probe=False):
     for key in KEYS:
-        reason = parameter_reject(key, p[key])
+        reason = parameter_reject(key, p[key], pair_probe=pair_probe)
         if reason:
             return reason
     if p["l3.sets"] < p["l2.sets"]:
@@ -137,10 +139,10 @@ def static_reject(p):
     return None  # Structural and TL checks remain Scala's responsibility.
 
 
-def static_spaces(ranges):
+def static_spaces(ranges, *, pair_probe=False):
     """Factor exact static constraints before heap enumeration, including RAM/set coupling."""
     domains = {key: tuple(value for value in ranges.get(key, (BASELINE[key],))
-                          if parameter_reject(key, value) is None) for key in KEYS}
+                          if parameter_reject(key, value, pair_probe=pair_probe) is None) for key in KEYS}
     for width in domains["ram.width"]:
         space = domains | {"ram.width": (width,)}
         for layer in ("l1", "l2", "l3"):
@@ -167,17 +169,19 @@ def helper_hashes():
     return {name: hashlib.sha256((VERILOG / name).read_bytes()).hexdigest() for name in helpers}
 
 
-def load_result(path, p, fingerprint):
+def load_result(path, p, fingerprint, *, pair_probe=False):
     if not path.exists():
         return None
     result = json.loads(path.read_text())
     if result.get("candidate") != p or result.get("status") not in STATUSES:
         raise ValueError(f"invalid result: {path}")
+    if result.get("pair_probe", False) is not pair_probe:
+        raise ValueError(f"result belongs to a different workload: {path}")
     if result["status"] in FEASIBLE | {"cex"}:
         if any(result.get(key) != val for key, val in fingerprint.items()):
             raise ValueError(f"result evidence is stale or missing source provenance: {path}")
     if result["status"] == "cex":
-        wanted, _ = expected_manifest(p)
+        wanted, _ = expected_manifest(p, pair_probe=pair_probe)
         if not result.get("sv_sha256"):
             raise ValueError(f"missing counterexample provenance: {path}")
         for name, state in result.get("properties", {}).items():
@@ -198,7 +202,7 @@ def load_result(path, p, fingerprint):
             raise ValueError(f"missing feasibility evidence: {path}")
         properties = result["properties"]
         expected = result["expected_properties"]
-        wanted_a, wanted_c = expected_manifest(p)
+        wanted_a, wanted_c = expected_manifest(p, pair_probe=pair_probe)
         def matches(items, declared, wanted):
             return (isinstance(items, dict) and isinstance(declared, list)
                     and len(items) == len(declared) == len(wanted) and set(items) == set(declared)
@@ -220,9 +224,9 @@ def load_result(path, p, fingerprint):
     return result
 
 
-def inspect(ranges, cap, runs):
+def inspect(ranges, cap, runs, *, pair_probe=False):
     total = math.prod(len(values) for values in ranges.values())
-    spaces = list(static_spaces(ranges))
+    spaces = list(static_spaces(ranges, pair_probe=pair_probe))
     eligible = sum(math.prod(map(len, space.values())) for space in spaces)
     counts = Counter(static_reject=total - eligible)
     attempted = 0
@@ -237,9 +241,9 @@ def inspect(ranges, cap, runs):
         "helper_sha256": helper_hashes(),
     }
     for rank, p in enumerate(eligible_candidates(spaces), 1):
-        reason = static_reject(p)
+        reason = static_reject(p, pair_probe=pair_probe)
         path = runs / digest(p)
-        result = load_result(path / "result.json", p, fingerprint)
+        result = load_result(path / "result.json", p, fingerprint, pair_probe=pair_probe)
         if result and (result["status"] == "static_reject") != bool(reason):
             raise ValueError(f"static rejection disagrees with candidate: {path}")
         status = "static_reject" if reason else result["status"] if result else "unrun"
@@ -256,7 +260,7 @@ def inspect(ranges, cap, runs):
             break
         if status in FEASIBLE:
             best, verdict = row, "pending_recheck"
-            recheck = load_result(runs / (digest(p) + "-recheck") / "result.json", p, fingerprint)
+            recheck = load_result(runs / (digest(p) + "-recheck") / "result.json", p, fingerprint, pair_probe=pair_probe)
             if recheck:
                 keys = ("sv_sha256", "source_sha256", "source_state", "submodule_revisions",
                         "tcl_sha256", "helper_sha256", "contract_sha256")
@@ -281,15 +285,16 @@ def inspect(ranges, cap, runs):
                 "ram_set_rule": "4 * sets <= 2**ram.width for each layer",
                 "hierarchy_set_rule": "l3.sets >= l2.sets",
                 "row_probe_rule": "blocks at byte addresses 0 and 4 occupy different Generator and L2 rows",
-                "source_rule": "at least three Acquire source IDs on each Generator and L2 link",
+                "source_rule": ("at least two Acquire source IDs per Generator and three per L2 link"
+                                if pair_probe else "at least three Acquire source IDs on each Generator and L2 link"),
                 "total": total, "eligible_total": eligible,
             },
             "attempted": attempted, "max_candidates": cap, "verdict": verdict,
             "best": best, "blocker": blocker, "next": next_row}
 
 
-def prepare(ranges, runs, row):
-    pruning = inspect(ranges, 0, runs)["static_pruning"]
+def prepare(ranges, runs, row, *, pair_probe=False):
+    pruning = inspect(ranges, 0, runs, pair_probe=pair_probe)["static_pruning"]
     evidence = runs / "static-pruning" / (hashlib.sha256(
         json.dumps(pruning, sort_keys=True).encode()).hexdigest() + ".json")
     evidence.parent.mkdir(parents=True, exist_ok=True)
@@ -311,20 +316,24 @@ def main():
     parser.add_argument("command", choices=("next", "prepare", "summary", "list"))
     parser.add_argument("--limit", type=int, default=20, help="number of rows for list")
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("search.json"))
-    parser.add_argument("--runs", type=Path, default=RUNS)
+    parser.add_argument("--runs", type=Path)
+    parser.add_argument("--pair-probe", action="store_true",
+                        help="require two Generator Acquires with a Probe and three Acquires per L2 link")
     args = parser.parse_args()
     ranges, cap = parse_config(args.config)
+    pair_probe = args.pair_probe
+    runs = args.runs or (PAIR_PROBE_RUNS if pair_probe else RUNS)
     if args.command == "list":
         if args.limit < 1:
             parser.error("--limit must be positive")
         for rank, p in enumerate(itertools.islice(
-                eligible_candidates(list(static_spaces(ranges))), args.limit), 1):
+                eligible_candidates(list(static_spaces(ranges, pair_probe=pair_probe))), args.limit), 1):
             print(json.dumps({"rank": rank, "hash": digest(p), "score": score(p)[:3],
-                              "candidate": p, "static_reject": static_reject(p)}, sort_keys=True))
+                              "candidate": p, "static_reject": static_reject(p, pair_probe=pair_probe)}, sort_keys=True))
     else:
-        report = inspect(ranges, cap, args.runs)
+        report = inspect(ranges, cap, runs, pair_probe=pair_probe)
         if args.command == "prepare":
-            prepare(ranges, args.runs, report["next"])
+            prepare(ranges, runs, report["next"], pair_probe=pair_probe)
         print(json.dumps(report if args.command == "summary" else report["next"], indent=2))
 
 

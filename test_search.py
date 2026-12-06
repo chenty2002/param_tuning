@@ -61,6 +61,24 @@ class SearchTest(unittest.TestCase):
             self.assertIn("three_per_link", search.static_reject(search.BASELINE | {f"{layer}.mshrs": 2}))
         self.assertIsNone(search.static_reject(search.BASELINE | {"l3.mshrs": 2}))
 
+    def test_pair_probe_admits_two_generator_sources_and_stops_on_unknown(self):
+        p = search.BASELINE | {"l1.mshrs": 2}
+        self.assertIsNone(search.static_reject(p, pair_probe=True))
+        self.assertIn("three_per_link", search.static_reject(p | {"l2.mshrs": 2}, pair_probe=True))
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            path = runs / search.digest(p) / "result.json"
+            path.parent.mkdir()
+            path.write_text(json.dumps({"candidate": p, "status": "unknown", "pair_probe": True}))
+            ranges = {"l1.mshrs": range(2, 5, 2)}
+            report = search.inspect(ranges, 0, runs, pair_probe=True)
+            self.assertEqual(report["eligible_total"], 2)
+            self.assertEqual(report["verdict"], "undetermined")
+            self.assertEqual(report["blocker"]["candidate"], p)
+            self.assertIsNone(report["next"])
+            with self.assertRaisesRegex(ValueError, "different workload"):
+                search.load_result(path, p, {})
+
     def test_empty_static_space_and_fixed_geometry(self):
         for change in ({"l1.ways": range(-1, 2)}, {"ram.width": range(1, 5)},
                        {"l3.blockBytes": range(4, 5)}, {"l2.channelBytes": range(2, 3)}):

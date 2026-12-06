@@ -38,3 +38,17 @@ L2 的同块唯一性按请求通道检查。Acquire 和 Probe 可以同时跟�
 结果默认写入 `verilog/runs-generator/`，可使用 `--runs PATH` 另选目录。每组保留输入参数、生成日志、逐项状态和波形，汇总写入 `search_summary.json`。已有结果保留在原目录。`runner.py` 默认运行一项，`--search` 自动连续运行和复核。中断后可用 `--resume-generated` 接续尚未开始的 JG，或用 `--finalize-existing` 读取已正常完成的 JG 输出。恢复时会核对参数、源码、工具脚本和生成的 SV。
 
 已完成的 Generator 实验中，首个可接受配置的 ways 为 `2/2/2`，sets 为 `2/4/4`，跟踪槽及 MSHR 为 `4/4/6`，RAM 地址位宽为 5。采用本仓库的静态检查后，它排第 57，之前的 56 个候选均取得回填反例。基线两轮验证各达到 30 项必需覆盖，168 条断言中各有 111 条获证，57 条在各自预算内未发现反例。该结果适用于上述工作负载、静态规则和有限验证时间。
+
+## 两笔 Acquire 与 Probe 交错
+
+使用 `--pair-probe` 选择这组并发检查。搜索顺序、地址和组数规则、断言、预算、未决即停止及独立复核均沿用默认流程。结果默认写入 `verilog/runs-generator-pair-probe/`。
+
+```bash
+python3 search.py list --pair-probe --limit 20
+python3 runner.py --search --pair-probe
+python3 search.py summary --pair-probe
+```
+
+Generator 每条出链发出两笔已握手、source ID 与块地址均不同的 Acquire，随后在收到 Grant 前观察到 Probe 有效信号，最后收到匹配其中一笔的 Grant。两条 L2 出链仍各要求三笔不同请求和匹配的 Grant。三个必需覆盖分别检查两条 Generator 链路、两条 L2 链路和四条链路组合。因此 `l1.mshrs=2` 可以进入验证，`l2.mshrs=2` 仍被静态排除。
+
+在 ways `2/2/2`、sets `2/4/4`、`ram.width=5` 下，`4/4/6` 基线达到 32 项必需覆盖，并在预算内无反例。`2/4/6` 达到 30 项覆盖，L2 三请求覆盖和组合覆盖在 60 秒内未达到，整组记为 `unknown`。这两组是定点对照。该模式下有 308 个静态合法候选排在基线之前，涉及 5–32 位 RAM 地址，尚未逐项验证。
