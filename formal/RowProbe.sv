@@ -5,7 +5,7 @@ module RowProbe #(parameter W=5)(input clock,reset, input aw1,aw2,input [W-1:0] 
   reg armed,halfbeat;
   reg [8:0] src;
   wire pair_ready=(&seen1) && (&seen2) && both_resident &&
-       l1row[0]==l1row[1] && l2row[0]!=l2row[1];
+       l1row[0]!=l1row[1] && l2row[0]!=l2row[1];
   wire start=pair_ready && bprobe && baddr==0;
   wire reply=armed && cack && caddr==0 && csrc==src;
   wire done=reply && (!cdata || halfbeat);
@@ -19,6 +19,6 @@ module RowProbe #(parameter W=5)(input clock,reset, input aw1,aw2,input [W-1:0] 
       if(done || (armed && bprobe && baddr==0)) armed<=0;
     end
   end
-  mixed_rows: cover property (@(posedge clock) disable iff(reset) pair_ready);
-  isolated_row_probe_ack: cover property (@(posedge clock) disable iff(reset) done);
+  separate_rows: cover property (@(posedge clock) disable iff(reset) pair_ready);
+  separate_rows_probe_ack: cover property (@(posedge clock) disable iff(reset) done);
 endmodule

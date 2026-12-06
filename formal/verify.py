@@ -4,28 +4,21 @@ from pathlib import Path
 import subprocess
 import sys
 
-from bindings import HERE, pair_bindings, workload_binding
+from bindings import HERE, burst_binding, row_binding
 from manifest import suites
 
 VERILOG = HERE.parent / "verilog"
 HELPERS = ("LogPerfHelper.v", "ResetCounter.sv", "STD_CLKGT_func.v", "ClockGate.v", "TLLogWriter.v")
 SOURCES = {
-    "core": (), "bus": ("Pair.sv", "Interleave.sv", "traffic_bind.sv"),
-    "crossed": ("Interleave.sv", "traffic_bind.sv", "Correlate.sv", "correlate_bind.sv"),
-    "profile": ("Service.sv", "service_bind.sv"), "free": ("Service.sv", "service_bind.sv"),
-    "eligible": ("Restart.sv", "restart_bind.sv"), "warm": ("Warm.sv",),
-    "pressure": ("Interference.sv",), "rowprobe": ("RowProbe.sv",),
+    "core": (),
+    "eligible": ("Restart.sv", "restart_bind.sv"),
+    "rows": ("RowProbe.sv",),
+    "burst": ("Burst.sv",),
 }
-SECONDS = dict(core=180, bus=60, crossed=25, profile=30, free=30, eligible=60, warm=60, pressure=60, rowprobe=60)
+SECONDS = dict(core=180, eligible=60, rows=60, burst=60)
 
 
 def negative_query(p):
-    if p["l1.mshrs"] == 2:
-        return "profile", "VerifyTop.stress.cold_issue_service"
-    if p["l2.mshrs"] == 2:
-        return "profile", "VerifyTop.stress.cross_layer_issue"
-    if p["l3.mshrs"] == 2:
-        return "free", "VerifyTop.stress.no_refill_bubble"
     if p["l3.mshrs"] <= 4:
         return "eligible", "VerifyTop.restart.eligible_restart"
     return None
@@ -57,20 +50,16 @@ def checked_window(directory, rtl, width):
     return path
 
 
-def query(root, p, suite, expected, stage, *, screen=False, guided=False):
+def query(root, p, suite, expected, stage, *, screen=False):
     directory = root / stage
     directory.mkdir()
     width = p["ram.width"]
     rtl = root / "VerifyTop.sv"
     flags = [f"+define+ADDR_WIDTH={width}", f"+define+L3_SET_BITS={p['l3.sets'].bit_length()-1}"]
-    if suite == "profile":
-        flags.append("+define+PROFILE")
-    if guided:
-        flags.append("+define+GUIDED")
     sources = [HERE / name for name in SOURCES[suite]]
-    if suite in {"bus", "rowprobe", "pressure", "warm"}:
+    if suite in {"rows", "burst"}:
         binding = directory / "bind.sv"
-        binding.write_text(pair_bindings(p) if suite == "bus" else workload_binding(p, suite))
+        binding.write_text(row_binding(p) if suite == "rows" else burst_binding(p))
         sources.append(binding)
     window = ""
     if screen and width > 5:
@@ -86,18 +75,16 @@ def query(root, p, suite, expected, stage, *, screen=False, guided=False):
             raise ValueError("cannot identify full 32-bit backing memory")
         rtl = directory / "full-width.sv"
         rtl.write_text(raw.replace(decl, "Memory[0:33'd4294967295]"))
-    core_or_bus = suite in {"core", "bus"}
     variables = dict(rtl=[rtl], helpers=[VERILOG / n for n in HELPERS], sources=sources,
                      flags=flags, window=[window] if window else [], suite=[suite],
-                     symbolic_probe=[int(width > 12 and suite in {"bus", "crossed"})],
-                     threads=[4 if suite in {"core", "bus", "free", "profile", "crossed"} and not screen else 2],
-                     engines=["J", "L", "Ht", "Hp"] if core_or_bus else ["J", "Ht", "Hp", "B"],
+                     threads=[4 if suite == "core" else 2],
+                     engines=["J", "L", "Ht", "Hp"] if suite == "core" else ["J", "Ht", "Hp", "B"],
                      seconds=[SECONDS[suite]], names=sorted(expected))
     # File-valued scalars are Tcl strings, even when the paths contain spaces.
     job = []
     for key, value in variables.items():
         expr = tcl_list(value)
-        if key in {"rtl", "window", "suite", "symbolic_probe", "threads", "seconds"}:
+        if key in {"rtl", "window", "suite", "threads", "seconds"}:
             expr = f"[lindex {expr} 0]"
         job.append(f"set {key} {expr}")
     (directory / "job.tcl").write_text("\n".join(job) + "\n")
@@ -147,12 +134,6 @@ def verify(root):
         for suite, (asserts, covers) in groups.items():
             expected = dict.fromkeys(asserts, "assert") | dict.fromkeys(covers, "cover")
             outcome, batch = query(root, p, suite, expected, suite)
-            if suite == "crossed" and not failed(batch):
-                target = "VerifyTop.integr.crossed_refill_delivery"
-                if batch[target][1] == "undetermined":
-                    _, retry = query(root, p, suite, {target: "cover"}, "crossed-guided", guided=True)
-                    if retry[target][1:] == ("covered", "processed"):
-                        batch.update(retry)
             outcomes.append(outcome)
             states.update(batch)
             if failed(batch):

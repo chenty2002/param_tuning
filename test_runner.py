@@ -129,11 +129,11 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(runner.parse_jg(directory, log, BASELINE)[0], "property_missing")
 
     def test_miss_coverage_is_required_for_both_l2_instances(self):
-        candidate = BASELINE | {"l2.sets": 2}
+        candidate = BASELINE
         assertions, covers = runner.expected_manifest(candidate)
         required = {"VerifyTop.param_cover_miss__l2_0", "VerifyTop.param_cover_miss__l2_1"}
         self.assertTrue(required <= covers)
-        self.assertEqual((len(assertions), len(covers)), (246, 63))
+        self.assertEqual((len(assertions), len(covers)), (168, 30))
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             log = directory / "jg.log"

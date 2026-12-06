@@ -5,10 +5,6 @@ if {$window ne ""} {analyze -sv12 {*}$flags $window}
 elaborate -top VerifyTop -bbox_a 65536
 clock clock
 reset reset
-if {$symbolic_probe} {
-    stopat -reset traffic.watched.choice
-    stopat traffic.watched.choice
-}
 if {$window ne "" && [llength [lsearch -all -inline -glob [get_property_list] *ram.mem_0_ext.window_instance_read]] != 1} {
     error "window RAM was not elaborated at the physical RAM instance"
 }
@@ -26,13 +22,6 @@ foreach prop [get_property_list] {
 }
 if {[llength $targets] != [llength $names]} {error "missing or duplicate required properties"}
 set result [prove -property $targets]
-if {$suite eq "bus"} {
-    foreach p $targets {
-        if {[string match *.bh_six_source_burst $p] && [dict get [get_property_info $p] status] eq "undetermined"} {
-            prove -property $p -engine_mode {Ht B N} -time_limit 30s
-        }
-    }
-}
 set f [open states.tsv w]
 puts $f "prove_result\t$result"
 file mkdir waves

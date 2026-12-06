@@ -37,11 +37,11 @@ class SearchTest(unittest.TestCase):
         ranges, _ = search.parse_config(Path(search.__file__).with_name("search.json"))
         spaces = list(search.static_spaces(ranges))
         first = next(search.eligible_candidates(spaces))
-        self.assertEqual(first, search.BASELINE | {layer + ".mshrs": 2 for layer in ("l1", "l2", "l3")})
+        self.assertEqual(first, search.BASELINE | {"l3.mshrs": 2})
         known = search.BASELINE
-        prefix = list(itertools.islice(search.eligible_candidates(spaces), 701))
+        prefix = list(itertools.islice(search.eligible_candidates(spaces), 57))
         self.assertEqual(prefix[-1], known)
-        self.assertEqual(len(set(map(search.digest, prefix))), 701)
+        self.assertEqual(len(set(map(search.digest, prefix))), 57)
         self.assertTrue(all(known[key] in values for key, values in ranges.items()))
         # min + n*step is unchanged: step=4 from min=2 excludes every power of two >2.
         excluded = dict(ranges, **{"l3.sets": range(2, 129, 4)})
@@ -55,8 +55,11 @@ class SearchTest(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertIn("l3.sets must be >= l2.sets", search.static_reject(candidate))
         self.assertIsNone(search.static_reject(search.BASELINE))
-        for change in ({"l2.sets": 2}, {"l1.sets": 4}):
-            self.assertIn("isolated_row_probe_ack", search.static_reject(search.BASELINE | change))
+        self.assertIn("separate_rows_probe_ack", search.static_reject(search.BASELINE | {"l2.sets": 2}))
+        self.assertIsNone(search.static_reject(search.BASELINE | {"l1.sets": 4}))
+        for layer in ("l1", "l2"):
+            self.assertIn("three_per_link", search.static_reject(search.BASELINE | {f"{layer}.mshrs": 2}))
+        self.assertIsNone(search.static_reject(search.BASELINE | {"l3.mshrs": 2}))
 
     def test_empty_static_space_and_fixed_geometry(self):
         for change in ({"l1.ways": range(-1, 2)}, {"ram.width": range(1, 5)},
@@ -104,7 +107,7 @@ class SearchTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "result evidence is stale"):
                 search.inspect(ranges, 0, runs)
             record.update(current, sv_sha256="sv")
-            name = "VerifyTop.stress.cold_issue_service"
+            name = "VerifyTop.restart.eligible_restart"
             record["properties"] = {name: "cex"}
             wave = path / "screen/waves" / (name + ".vcd")
             wave.parent.mkdir(parents=True)

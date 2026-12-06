@@ -8,30 +8,31 @@ FORMAL = Path(__file__).resolve().parent
 
 def core_manifest(candidate):
     assertions, covers = set(), set()
-    for layer in ("l1", "l2"):
-        ways, sets, mshrs = (candidate[f"{layer}.{key}"] for key in
-                             ("ways", "sets", "mshrs"))
-        for index in range(2):
-            suffix = f"__{layer}_{index}"
-            for family in ("way_index", "unique_live_tag", "address_decode",
-                           "block_boundary", "block_size", "beat_shape", "mshr_capacity",
-                           "mshr_progress", "beat_stable"):
-                if family != "unique_live_tag":
-                    assertions.add(f"VerifyTop.param_{family}{suffix}")
-            for channel in ("c", "d"):
-                assertions.add(f"VerifyTop.param_beat_stable{suffix}_{channel}")
-                assertions.add(f"VerifyTop.param_beat_shape{suffix}_{channel}")
-            for way in range(ways):
-                assertions.add(f"VerifyTop.param_way_isolation{suffix}_{way}")
-            for left, right in itertools.combinations(range(ways), 2):
-                assertions.add(f"VerifyTop.param_unique_live_tag{suffix}_{left}_{right}")
-            for left, right in itertools.combinations(range(mshrs), 2):
-                assertions.add(f"VerifyTop.param_mshr_unique{suffix}_{left}_{right}")
-            covers.add(f"VerifyTop.param_cover_two_mshrs{suffix}")
-            covers.add(f"VerifyTop.param_cover_two_ways{suffix}")
-            if layer == "l2":
-                covers.add(f"VerifyTop.param_cover_miss{suffix}")
-            covers.update(f"VerifyTop.param_cover_set{suffix}_{set}" for set in range(sets))
+    ways, sets, mshrs = (candidate[f"l2.{key}"] for key in ("ways", "sets", "mshrs"))
+    for index in range(2):
+        suffix = f"__l2_{index}"
+        for family in ("way_index", "address_decode", "block_boundary", "block_size",
+                       "beat_shape", "mshr_capacity", "mshr_progress", "beat_stable"):
+            assertions.add(f"VerifyTop.param_{family}{suffix}")
+        for channel in ("c", "d"):
+            for family in ("beat_stable", "beat_shape"):
+                assertions.add(f"VerifyTop.param_{family}{suffix}_{channel}")
+        for way in range(ways):
+            assertions.add(f"VerifyTop.param_way_isolation{suffix}_{way}")
+        for left, right in itertools.combinations(range(ways), 2):
+            assertions.add(f"VerifyTop.param_unique_live_tag{suffix}_{left}_{right}")
+        for left, right in itertools.combinations(range(mshrs), 2):
+            assertions.add(f"VerifyTop.param_mshr_unique_within_channel{suffix}_{left}_{right}")
+        for family in ("two_mshrs", "two_ways", "miss"):
+            covers.add(f"VerifyTop.param_cover_{family}{suffix}")
+        covers.update(f"VerifyTop.param_cover_set{suffix}_{row}" for row in range(sets))
+        suffix = f"__generator_{index}"
+        for family in ("beat_stable", "a_backpressure"):
+            assertions.add(f"VerifyTop.param_{family}{suffix}")
+        for slot in range(candidate["l1.mshrs"]):
+            for family in ("alloc_idle", "install", "retire"):
+                assertions.add(f"VerifyTop.param_{family}{suffix}_{slot}")
+        covers.add(f"VerifyTop.param_cover_two_sources{suffix}")
     l3_ways = candidate["l3.ways"]
     l3_mshrs = candidate["l3.mshrs"]
     assertions.update(f"VerifyTop.param_{family}__l3" for family in
@@ -55,7 +56,7 @@ def core_manifest(candidate):
                        "VerifyTop.param_ram_data__readback",
                        "VerifyTop.param_ram_lanes__masked_write"})
     covers.add("VerifyTop.param_cover_ram_readback")
-    for layer in ("l1", "l2", "l3"):
+    for layer in ("l2", "l3"):
         for index in range(1 if layer == "l3" else 2):
             suffix = layer if layer == "l3" else f"{layer}_{index}"
             assertions.add(f"VerifyTop.param_a_backpressure__{suffix}")

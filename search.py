@@ -33,7 +33,7 @@ STATUSES = REJECTED | FEASIBLE | UNRESOLVED
 ROOT = Path(__file__).resolve().parent
 PROJECT = ROOT / "param_tuning_example"
 VERILOG = ROOT / "verilog"
-RUNS = VERILOG / "runs-row-probe"
+RUNS = VERILOG / "runs-generator"
 PROPERTY_NAMES = {
     "param_way_index", "param_way_isolation", "param_unique_live_tag",
     "param_address_decode", "param_block_boundary", "param_block_size",
@@ -108,13 +108,15 @@ def parameter_reject(key, value):
         return f"{key} must be >= 2 (two-way coverage)"
     if field == "sets" and (value < 2 or value & (value - 1)):
         return f"{key} must be a power of two >= 2"
-    if field == "sets" and layer in {"l1", "l2"}:
-        first, second = (address // BASELINE[f"{layer}.blockBytes"] % value
+    if key == "l2.sets":
+        first, second = (address // BASELINE["l2.blockBytes"] % value
                          for address in ROW_PROBE_ADDRESSES)
-        if (first == second) != (layer == "l1"):
-            return f"{key} cannot reach isolated_row_probe_ack at addresses {ROW_PROBE_ADDRESSES}"
+        if first == second:
+            return f"{key} cannot reach separate_rows_probe_ack at addresses {ROW_PROBE_ADDRESSES}"
     if field == "mshrs" and value < MIN_MSHRS[layer]:
-        return f"{key} must be >= {MIN_MSHRS[layer]} (frozen contract)"
+        return f"{key} must be >= {MIN_MSHRS[layer]}"
+    if key in {"l1.mshrs", "l2.mshrs"} and value < 3:
+        return f"{key} needs at least three Acquire source IDs for three_per_link"
     if field in {"blockBytes", "channelBytes"} and value != BASELINE[key]:
         return f"{key} is fixed at {BASELINE[key]} by ParamVerifyTop"
     if key == "ram.width" and not 5 <= value <= 32:
@@ -278,7 +280,8 @@ def inspect(ranges, cap, runs):
                             for key in KEYS},
                 "ram_set_rule": "4 * sets <= 2**ram.width for each layer",
                 "hierarchy_set_rule": "l3.sets >= l2.sets",
-                "row_probe_rule": "blocks at byte addresses 0 and 4 share an L1 row and occupy different L2 rows",
+                "row_probe_rule": "blocks at byte addresses 0 and 4 occupy different Generator and L2 rows",
+                "source_rule": "at least three Acquire source IDs on each Generator and L2 link",
                 "total": total, "eligible_total": eligible,
             },
             "attempted": attempted, "max_candidates": cap, "verdict": verdict,

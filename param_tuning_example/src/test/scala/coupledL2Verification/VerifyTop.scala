@@ -10,7 +10,7 @@ import chiselFv.ResetCounter
 import coupledL2._
 import coupledL2.MetaData._
 import coupledL2.tl2tl.{Slice => L2Slice, _}
-import coupledL2AsL1._
+import messageGenerator.{MessageGeneratorParam, TLMessageGenerator}
 import freechips.rocketchip.diplomacy._
 import freechips.rocketchip.tile.MaxHartIdBits
 import freechips.rocketchip.tilelink._
@@ -52,11 +52,6 @@ case class TuningParams(
 
 class VerifyTop(tuning: TuningParams)
                (implicit p: Parameters) extends LazyModule {
-  // Necessary for the two real tag-write rows observed by isolated_row_probe_ack.
-  private def probeRow(address: Int, sets: Int): Int = (address / 2) % sets
-  require(probeRow(0, tuning.l1Sets) == probeRow(4, tuning.l1Sets) &&
-    probeRow(0, tuning.l2Sets) != probeRow(4, tuning.l2Sets),
-    "isolated_row_probe_ack requires addresses 0 and 4 in one L1 row and distinct L2 rows")
   require(tuning.l3Sets >= tuning.l2Sets,
     "l3.sets must be >= l2.sets")
 
@@ -73,55 +68,15 @@ class VerifyTop(tuning: TuningParams)
 
   val nrL2 = 2
 
-  def createClientNode(name: String, sources: Int) = {
-    val masterNode = TLClientNode(Seq(
-      TLMasterPortParameters.v2(
-        masters = Seq(
-          TLMasterParameters.v1(
-            name = name,
-            sourceId = IdRange(0, sources),
-            supportsProbe = TransferSizes(cacheParams.blockBytes)
-          )
-        ),
-        channelBytes = TLChannelBeatBytes(cacheParams.blockBytes),
-        minLatency = 1,
-        echoFields = Nil,
-        requestFields = Seq(AliasField(2)),
-        responseKeys = cacheParams.respKey
-      )
-    ))
-    masterNode
+  val generators = (0 until nrL2).map { i =>
+    LazyModule(new TLMessageGenerator(MessageGeneratorParam(
+      name = s"generator_$i", ways = tuning.l1Ways, sets = tuning.l1Sets,
+      blockBytes = 2, channelBytes = TLChannelBeatBytes(1),
+      sourceIdRange = IdRange(0, tuning.l1Mshrs),
+      reqField = cacheParams.reqField, respKey = cacheParams.respKey
+    )))
   }
-  val l0_nodes = (0 until nrL2).map(i => createClientNode(s"L0_$i", 32))
-
-  val coupledL2AsL1 = (0 until nrL2).map(i => LazyModule(new TLCoupledL2AsL1()(baseConfig(1).alter((_, here, _) => {
-    case L2ParamKey => L2Param(
-      name = s"L1d_$i",
-      ways = tuning.l1Ways,
-      sets = tuning.l1Sets,
-      blockBytes = 2,
-      channelBytes = TLChannelBeatBytes(1),
-      mshrs = tuning.l1Mshrs,
-      clientCaches = Seq(L1Param(aliasBitsOpt = Some(2))),
-      // echoField = Seq(DirtyField()),
-      hartId = i,
-      prefetch = Seq(InputAsPrefectchParam())
-    )
-    case huancun.BankBitsKey => 0
-    case LogUtilsOptionsKey => LogUtilsOptions(
-      false,
-      here(L2ParamKey).enablePerf,
-      here(L2ParamKey).FPGAPlatform
-    )
-    case PerfCounterOptionsKey => PerfCounterOptions(
-      here(L2ParamKey).enablePerf && !here(L2ParamKey).FPGAPlatform,
-      here(L2ParamKey).enableRollingDB && !here(L2ParamKey).FPGAPlatform,
-      XSPerfLevel.withName("VERBOSE"),
-      i
-    )
-  })))
-  )
-  val l1d_nodes = coupledL2AsL1.map(_.node)
+  val l1d_nodes = generators.map(_.node)
 
   val coupledL2 = (0 until nrL2).map(i => LazyModule(new TL2TLCoupledL2()(baseConfig(1).alter((_, here, _) => {
     case L2ParamKey => L2Param(
@@ -188,10 +143,6 @@ class VerifyTop(tuning: TuningParams)
   val xbar = TLXbar()
   val ram = LazyModule(new TLRAM(AddressSet(0, (BigInt(1) << tuning.ramWidth) - 1), beatBytes = 1))
 
-  l0_nodes.zip(l1d_nodes) map {
-    case (l0, l1d) => l1d := l0
-  }
-
   l1d_nodes.zip(l2_nodes).zipWithIndex map {
     case ((l1d, l2), i) => l2 := 
         TLLogger(s"L2_L1[${i}].C[0]", !cacheParams.FPGAPlatform && cacheParams.enableTLLog) := 
@@ -213,15 +164,6 @@ class VerifyTop(tuning: TuningParams)
       l3.node :=* xbar
 
   lazy val module = new LazyModuleImp(this) {
-    coupledL2AsL1.foreach {
-      l1 => {
-        l1.module.io.debugTopDown <> DontCare
-        l1.module.io.hartId := DontCare
-        l1.module.io.pfCtrlFromCore := DontCare
-        l1.module.io.l2_tlb_req <> DontCare
-      }
-    }
-
     coupledL2.foreach {
       l2 => {
         l2.module.io.debugTopDown <> DontCare
@@ -238,11 +180,10 @@ class VerifyTop(tuning: TuningParams)
       val inputRequestType = Input(Bool()) // 0 Acquire, 1 Release
     }))
 
-    coupledL2AsL1.zipWithIndex.foreach{
-      case (node, i) =>
-        node.module.io_inputAddr := io(i).inputAddr
-        node.module.io_inputNeedT := io(i).inputNeedT
-        node.module.io_requestType := io(i).inputRequestType
+    generators.zipWithIndex.foreach { case (g,i) =>
+      g.module.io.in_addr := io(i).inputAddr
+      g.module.io.in_isAcquire := !io(i).inputRequestType
+      g.module.io.in_param := io(i).inputNeedT
     }
 
     // 复位至少被时钟采样一次后，调参断言才开始检查。
@@ -320,27 +261,7 @@ class VerifyTop(tuning: TuningParams)
          taskTag === (address >> (log2Ceil(sets) + 1)).asUInt &&
          taskOff === address(0))
       // 断言：A 请求握手时，set/tag/offset 与地址按配置切分的结果一致。
-      if (layer == "l1") {
-        // L1 traffic enters through Input2Req, rather than the unused L0 A port.
-        val req = slice.sinkA.io.prefetchReq.get
-        val reqValid = BoringUtils.bore(req.valid)
-        val reqReady = BoringUtils.bore(req.ready)
-        val reqBits = BoringUtils.bore(req.bits)
-        val inputReq = coupledL2AsL1(index).module.prefetcher.get.io.req
-        val inputValid = BoringUtils.bore(inputReq.valid)
-        val inputReady = BoringUtils.bore(inputReq.ready)
-        val inputBits = BoringUtils.bore(inputReq.bits)
-        // L1 还检查 Input2Req 地址解码及预取请求转内部任务；任务 offset 固定为 0。
-        paramAssert(decodedA &&
-          (!(reqValid && reqReady) ||
-            (taskSet === reqBits.set && taskTag === reqBits.tag && taskOff === 0.U)) &&
-          (!(inputValid && inputReady) ||
-            (inputBits.set === io(index).inputAddr(log2Ceil(sets), 1) &&
-             inputBits.tag === (io(index).inputAddr >> (log2Ceil(sets) + 1)).asUInt)),
-          s"param_address_decode__${layer}_$index")
-      } else {
-        paramAssert(decodedA, s"param_address_decode__${layer}_$index")
-      }
+      paramAssert(decodedA, s"param_address_decode__${layer}_$index")
 
       val outA = slice.io.out.a
       val outValid = BoringUtils.bore(outA.valid)
@@ -384,12 +305,14 @@ class VerifyTop(tuning: TuningParams)
         CoverProperty(allocation.valid && allocation.bits.task.fromA &&
           !allocation.bits.dirResult.hit, s"param_cover_miss__l2_$index")
       }
-      // 断言：两个有效 MSHR 不得同时跟踪相同的 set/tag。
+      // Acquire and Probe can occupy separate slots for the same cache block.
+      val channel = (0 until mshrs).map(i => BoringUtils.bore(slice.mshrCtl.mshrs(i).io.status.bits.channel))
       for (left <- 0 until mshrs; right <- left + 1 until mshrs) {
         val (validA, setA, tagA) = slots(left)
         val (validB, setB, tagB) = slots(right)
-        paramAssert(!(validA && validB && setA === setB && tagA === tagB),
-          s"param_mshr_unique__${layer}_${index}_${left}_$right")
+        val sameBlock = validA && validB && setA === setB && tagA === tagB
+        paramAssert(!sameBlock || channel(left) =/= channel(right),
+          s"param_mshr_unique_within_channel__${layer}_${index}_${left}_$right")
       }
       // 覆盖：至少两个普通 MSHR 同时有效。
       CoverProperty(occupied >= 2.U,
@@ -461,9 +384,27 @@ class VerifyTop(tuning: TuningParams)
       paramAssert(!dValid || dBits.size <= 1.U,
         s"param_beat_shape__${layer}_${index}_d")
     }
-    coupledL2AsL1.zipWithIndex.foreach { case (l1, i) =>
-      checkSlice(l1.module.slices.head.asInstanceOf[L1Slice], "l1", i,
-        tuning.l1Ways, tuning.l1Sets, tuning.l1Mshrs)
+    generators.zipWithIndex.foreach { case (g, i) =>
+      val m = g.module
+      val valid = BoringUtils.bore(m.out.a.valid)
+      val ready = BoringUtils.bore(m.out.a.ready)
+      val payload = BoringUtils.bore(m.out.a.bits).asUInt
+      val stalled = RegNext(valid && !ready, false.B)
+      paramAssert(!stalled || (valid && payload === RegNext(payload)), s"param_beat_stable__generator_$i")
+      val live = BoringUtils.bore(m.entryActive)
+      val take = BoringUtils.bore(m.allocateAcquire)
+      val slot = BoringUtils.bore(m.allocIdx)
+      val ack = BoringUtils.bore(m.out.e.valid) && BoringUtils.bore(m.out.e.ready)
+      val retired = BoringUtils.bore(m.grantAckIdx)
+      for (k <- 0 until tuning.l1Mshrs) {
+        val alloc = take && slot === k.U
+        val free = ack && retired === k.U
+        paramAssert(!alloc || !live(k), s"param_alloc_idle__generator_${i}_$k")
+        paramAssert(!RegNext(alloc,false.B) || live(k), s"param_install__generator_${i}_$k")
+        paramAssert(!RegNext(free,false.B) || !live(k), s"param_retire__generator_${i}_$k")
+      }
+      paramAssert(!live.asUInt.andR || !take, s"param_a_backpressure__generator_$i")
+      CoverProperty(PopCount(live) >= 2.U, s"param_cover_two_sources__generator_$i")
     }
     coupledL2.zipWithIndex.foreach { case (l2, i) =>
       checkSlice(l2.module.slices.head.asInstanceOf[L2Slice], "l2", i,
